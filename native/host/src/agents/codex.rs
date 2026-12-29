@@ -1,7 +1,7 @@
 //! Codex (`codex exec --json`): one process per turn, its lines in "Codex shapes".
 //! Grok, Muse, OpenCode, Antigravity, Pi and Oh My Pi report in the same shapes through their own adapters.
 use serde_json::{json, Value};
-use super::lines::{hub_id, n, s, Cx, Fx};
+use super::lines::{hub_id, n, s, tool_summary, Cx, Fx};
 
 // Match the Claude MCP allowance for hub tools. External servers keep their own timeouts.
 const TOOL_TIMEOUT_SEC: u64 = 86_400;
@@ -179,6 +179,20 @@ impl Cx {
                     "agent_message" => { out.push(json!({"$":"MessagePosted","thread":th,"msg":if id.is_empty() { hub_id("c", at, seq) } else { format!("{id}-{at}-{seq}") },"role":"assistant","text":s(it, "text"),"at":at})); fx.delta_end = true }
                     "command_execution" => out.push(json!({"$":"ActivityLogged","thread":th,"act":if id.is_empty() { hub_id("x", at, seq) } else { format!("{id}-{at}-{seq}") },"tone":"tool","kind":"shell","summary":super::providers::acp::extract_command(it, true).unwrap_or_else(|| s(it, "command").to_string()),"at":at})),
                     "file_change" => out.push(json!({"$":"ActivityLogged","thread":th,"act":hub_id("f", at, seq),"tone":"tool","kind":"edit","summary":it.get("changes").map(|c| c.to_string()).unwrap_or_else(|| "null".into()),"at":at})),
+                    "mcp_tool_call" => {
+                        let server = s(it, "server");
+                        let tool = s(it, "tool");
+                        let kind = if !server.is_empty() && !tool.is_empty() { format!("mcp__{server}__{tool}") } else if !tool.is_empty() { tool.to_string() } else { "tool".to_string() };
+                        let act = if id.is_empty() { hub_id("m", at, seq) } else { format!("{id}-{at}-{seq}") };
+                        let failed = s(it, "status") == "failed" || it.get("error").is_some_and(|e| !e.is_null());
+                        if failed {
+                            let msg = it.get("error").and_then(|e| e.get("message")).and_then(Value::as_str).filter(|m| !m.trim().is_empty()).unwrap_or("MCP tool call failed");
+                            out.push(json!({"$":"ActivityLogged","thread":th,"act":act,"tone":"error","kind":kind,"summary":msg,"at":at}));
+                        } else {
+                            let summary = tool_summary(&kind, it.get("arguments").unwrap_or(&Value::Null));
+                            out.push(json!({"$":"ActivityLogged","thread":th,"act":act,"tone":"tool","kind":kind,"summary":summary,"at":at}));
+                        }
+                    }
                     "todo_list" => out.push(json!({"$":"TodosChanged","thread":th,"who":"agent","data":todo_data(it),"at":at})),
                     "reasoning" if self.think && !s(it, "text").trim().is_empty() => out.push(json!({"$":"ActivityLogged","thread":th,"act":format!("think:{}", if id.is_empty() { hub_id("r", at, seq) } else { format!("{id}-{at}-{seq}") }),"tone":"thinking","kind":"thinking","summary":s(it, "text"),"at":at})),
                     _ => {}
@@ -425,6 +439,28 @@ mod tests {
         assert_eq!(fx1.events[0]["summary"], "cargo test --offline");
         let fx2 = cx.codex_line(&json!({"type":"item.completed","item":{"id":"c2","type":"command_execution","command":["/bin/bash","-lc","git status"]}}), "codex", "gpt", 11);
         assert_eq!(fx2.events[0]["summary"], "git status");
+    }
+    #[test] fn mcp_tool_call_logs_tool_activity_and_failed_calls_as_errors() {
+        let mut cx = Cx::new("t1");
+        let fx1 = cx.codex_line(&json!({"type":"item.completed","item":{"id":"item_3","type":"mcp_tool_call","server":"backplane","tool":"kicad_sim","arguments":{"path":"/p/lowpass.kicad_sch"},"status":"completed"}}), "codex", "gpt", 10);
+        assert_eq!(fx1.events.len(), 1);
+        assert_eq!(fx1.events[0]["$"], "ActivityLogged");
+        assert_eq!(fx1.events[0]["act"], "item_3-10-1");
+        assert_eq!(fx1.events[0]["tone"], "tool");
+        assert_eq!(fx1.events[0]["kind"], "mcp__backplane__kicad_sim");
+        assert_eq!(fx1.events[0]["summary"], "/p/lowpass.kicad_sch");
+        assert_eq!(crate::present::thread::shown_name(fx1.events[0]["kind"].as_str().unwrap()), "kicad_sim");
+
+        let fx2 = cx.codex_line(&json!({"type":"item.completed","item":{"type":"mcp_tool_call","server":"pcbparts","tool":"lcsc_search","arguments":{"query":"150nF 0603"},"status":"completed"}}), "codex", "gpt", 11);
+        assert_eq!(fx2.events[0]["tone"], "tool");
+        assert_eq!(fx2.events[0]["kind"], "mcp__pcbparts__lcsc_search");
+        assert_eq!(fx2.events[0]["summary"], "150nF 0603");
+        assert_eq!(crate::present::thread::shown_name(fx2.events[0]["kind"].as_str().unwrap()), "parts_search");
+
+        let fx3 = cx.codex_line(&json!({"type":"item.completed","item":{"id":"item_4","type":"mcp_tool_call","server":"backplane","tool":"kicad_edit","arguments":{},"status":"failed","error":{"message":"approval required"}}}), "codex", "gpt", 12);
+        assert_eq!(fx3.events[0]["tone"], "error");
+        assert_eq!(fx3.events[0]["kind"], "mcp__backplane__kicad_edit");
+        assert_eq!(fx3.events[0]["summary"], "approval required");
     }
 }
 
